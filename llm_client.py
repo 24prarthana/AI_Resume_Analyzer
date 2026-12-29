@@ -1,126 +1,253 @@
 
 import os
-import json
-import time
 from pathlib import Path
 
 from dotenv import load_dotenv
 from google import genai
-from google.genai import types
 
-# Load environment variables
-BASE_DIR = Path(__file__).resolve().parent
-load_dotenv(BASE_DIR / ".env", override=True)
 
-API_KEY = os.getenv("LLM_API_KEY", "").strip()
-PRIMARY_MODEL = os.getenv(
-    "LLM_MODEL", "gemini-3.5-flash-lite"
+# --------------------------------------------------
+# ENVIRONMENT CONFIGURATION
+# --------------------------------------------------
+
+PROJECT_DIR = Path(__file__).resolve().parent
+ENV_FILE = PROJECT_DIR / ".env"
+
+# Load environment variables from the project folder
+load_dotenv(dotenv_path=ENV_FILE, override=True)
+
+# Support either environment variable name
+API_KEY = (
+    os.getenv("GEMINI_API_KEY")
+    or os.getenv("LLM_API_KEY")
+    or ""
 ).strip()
 
-# Try other models if the primary model is temporarily unavailable
-FALLBACK_MODELS = [
-    PRIMARY_MODEL,
-    "gemini-3.1-flash-lite",
-    "gemini-2.5-flash-lite",
-    "gemini-3.5-flash"
-]
+MODEL_NAME = os.getenv(
+    "GEMINI_MODEL",
+    "gemini-3.5-flash-lite"
+).strip()
 
-_last_error = None
-_last_model = None
+# Remove models/ prefix if supplied
+MODEL_NAME = MODEL_NAME.replace("models/", "")
 
 
-def get_last_error():
-    return _last_error
+# --------------------------------------------------
+# CLIENT INITIALIZATION
+# --------------------------------------------------
+
+_client = None
 
 
-def get_last_model():
-    return _last_model
+def get_client():
+    """Create and return the Gemini client."""
 
-
-def generate_json(prompt):
-    global _last_error, _last_model
-
-    _last_error = None
-    _last_model = None
+    global _client
 
     if not API_KEY:
-        _last_error = "Gemini API key missing from .env"
-        return None
+        raise RuntimeError(
+            "Gemini API key missing. Add GEMINI_API_KEY "
+            "or LLM_API_KEY to your .env file."
+        )
+
+    if _client is None:
+        _client = genai.Client(api_key=API_KEY)
+
+    return _client
+
+
+def is_configured():
+    """Check whether the Gemini API key is configured."""
+    return bool(API_KEY)
+
+
+def get_model_name():
+    """Return the configured Gemini model."""
+    return MODEL_NAME
+
+
+# --------------------------------------------------
+# GENERAL TEXT GENERATION
+# --------------------------------------------------
+
+def generate_text(prompt, temperature=0.3):
+    """
+    Send a prompt to Gemini and return generated text.
+
+    Args:
+        prompt: Input prompt.
+        temperature: Generation temperature.
+
+    Returns:
+        Generated text as a string.
+    """
+
+    if not prompt or not str(prompt).strip():
+        raise ValueError("Prompt cannot be empty.")
+
+    client = get_client()
+
+    response = client.models.generate_content(
+        model=MODEL_NAME,
+        contents=str(prompt),
+        config={
+            "temperature": temperature
+        }
+    )
+
+    result = getattr(response, "text", None)
+
+    if not result:
+        raise RuntimeError(
+            "Gemini returned an empty response."
+        )
+
+    return result.strip()
+
+
+# --------------------------------------------------
+# RESUME ANALYSIS
+# --------------------------------------------------
+
+def analyze_resume(resume_text, job_description=""):
+    """
+    Analyze a resume using Gemini.
+
+    Args:
+        resume_text: Extracted resume text.
+        job_description: Optional job description.
+
+    Returns:
+        Gemini-generated analysis as a string.
+    """
+
+    if not resume_text or not resume_text.strip():
+        raise ValueError("Resume text is empty.")
+
+    if job_description and job_description.strip():
+
+        prompt = f"""
+You are an expert AI resume analyst and career advisor.
+
+Analyze the following resume against the job description.
+
+RESUME:
+{resume_text}
+
+JOB DESCRIPTION:
+{job_description}
+
+Provide the analysis in these sections:
+
+1. Estimated Job Match Score (0-100)
+2. Estimated Resume Quality Score (0-100)
+3. Professional Resume Summary
+4. Matching Skills and Technologies
+5. Missing or Weak Skills
+6. Relevant Experience Analysis
+7. Project Strengths
+8. ATS Optimization Recommendations
+9. Specific Resume Improvement Suggestions
+10. Interview Questions Based on the Resume
+
+Be specific, evidence-based, and honest.
+Do not invent qualifications or experience.
+Explain that match scores are estimates, not hiring decisions.
+"""
+
+    else:
+
+        prompt = f"""
+You are an expert AI resume analyst and career advisor.
+
+Analyze the following resume.
+
+RESUME:
+{resume_text}
+
+Provide the analysis in these sections:
+
+1. Professional Resume Summary
+2. Core Technical Skills
+3. Key Strengths
+4. Potential Skill Gaps
+5. Experience and Project Evaluation
+6. ATS Optimization Recommendations
+7. Suitable Job Roles
+8. Resume Quality Score (0-100)
+9. Recommended Improvements
+10. Interview Questions Based on the Resume
+
+Be specific, evidence-based, and honest.
+Do not invent qualifications or experience.
+"""
+
+    return generate_text(prompt, temperature=0.3)
+
+
+# --------------------------------------------------
+# JOB MATCH ANALYSIS
+# --------------------------------------------------
+
+def match_resume_to_job(resume_text, job_description):
+    """Generate a focused resume-to-job comparison."""
+
+    if not resume_text.strip():
+        raise ValueError("Resume text is empty.")
+
+    if not job_description.strip():
+        raise ValueError("Job description is empty.")
+
+    prompt = f"""
+Compare this candidate's resume with the job description.
+
+RESUME:
+{resume_text}
+
+JOB DESCRIPTION:
+{job_description}
+
+Return:
+
+1. Overall match percentage
+2. Matching technical skills
+3. Missing technical skills
+4. Relevant experience
+5. Project relevance
+6. ATS keyword gaps
+7. Five actionable improvements
+8. Five likely interview questions
+
+Only use information supported by the resume.
+Do not fabricate experience or skills.
+"""
+
+    return generate_text(prompt, temperature=0.2)
+
+
+# --------------------------------------------------
+# CONNECTION TEST
+# --------------------------------------------------
+
+def test_connection():
+    """Test the Gemini API connection."""
 
     try:
-        client = genai.Client(api_key=API_KEY)
+        response = generate_text(
+            "Reply with exactly: Gemini connection successful.",
+            temperature=0
+        )
 
-        # Remove duplicate model names
-        models = list(dict.fromkeys(FALLBACK_MODELS))
-
-        for model in models:
-
-            for attempt in range(2):
-
-                try:
-                    response = client.models.generate_content(
-                        model=model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(
-                            system_instruction=(
-                                "You are an expert AI resume analyst. "
-                                "Analyze resumes accurately. "
-                                "Never invent skills or experience. "
-                                "Return valid JSON only."
-                            ),
-                            temperature=0.2,
-                            response_mime_type="application/json"
-                        )
-                    )
-
-                    content = response.text
-
-                    if not content:
-                        raise ValueError(
-                            "Gemini returned an empty response."
-                        )
-
-                    result = json.loads(content)
-
-                    if not isinstance(result, dict):
-                        raise ValueError(
-                            "Expected a JSON object."
-                        )
-
-                    _last_model = model
-                    return result
-
-                except Exception as error:
-
-                    error_message = str(error)
-                    _last_error = (
-                        f"{type(error).__name__}: {error_message}"
-                    )
-
-                    # Retry temporary server errors
-                    temporary = any(
-                        code in error_message
-                        for code in ["503", "429", "500", "502"]
-                    )
-
-                    if temporary and attempt == 0:
-                        time.sleep(2)
-                        continue
-
-                    # Do not retry authentication or permission errors
-                    if any(
-                        code in error_message
-                        for code in ["400", "401", "403"]
-                    ):
-                        return None
-
-                    # Try the next model
-                    break
-
-        return None
+        return {
+            "success": True,
+            "model": MODEL_NAME,
+            "message": response
+        }
 
     except Exception as error:
-        _last_error = (
-            f"{type(error).__name__}: {error}"
-        )
-        return None
+
+        return {
+            "success": False,
+            "model": MODEL_NAME,
+            "error": str(error)
+        }
