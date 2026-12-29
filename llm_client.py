@@ -1,53 +1,76 @@
 
+"""
+CareerGPT - Gemini LLM Client
+Supports:
+- Local .env configuration
+- Streamlit Cloud Secrets
+- Gemini text generation
+- JSON generation
+- Resume analysis
+"""
+
 import os
+import json
+import re
 from pathlib import Path
 
+import streamlit as st
 from dotenv import load_dotenv
 from google import genai
 
 
-# --------------------------------------------------
-# ENVIRONMENT CONFIGURATION
-# --------------------------------------------------
+# ==================================================
+# 1. LOAD ENVIRONMENT CONFIGURATION
+# ==================================================
 
 PROJECT_DIR = Path(__file__).resolve().parent
 ENV_FILE = PROJECT_DIR / ".env"
 
-# Load environment variables from the project folder
-load_dotenv(dotenv_path=ENV_FILE, override=True)
+# Do not overwrite existing environment variables
+load_dotenv(dotenv_path=ENV_FILE, override=False)
 
-# Support either environment variable name
+
+def read_config(name, default=""):
+    """Read configuration from Streamlit Secrets or environment."""
+
+    try:
+        value = st.secrets.get(name)
+        if value:
+            return str(value).strip()
+    except Exception:
+        pass
+
+    return os.getenv(name, default).strip()
+
+
 API_KEY = (
-    os.getenv("GEMINI_API_KEY")
-    or os.getenv("LLM_API_KEY")
-    or ""
-).strip()
+    read_config("GEMINI_API_KEY")
+    or read_config("LLM_API_KEY")
+)
 
-MODEL_NAME = os.getenv(
+MODEL_NAME = read_config(
     "GEMINI_MODEL",
     "gemini-3.5-flash-lite"
-).strip()
-
-# Remove models/ prefix if supplied
-MODEL_NAME = MODEL_NAME.replace("models/", "")
+).replace("models/", "").strip()
 
 
-# --------------------------------------------------
-# CLIENT INITIALIZATION
-# --------------------------------------------------
+# ==================================================
+# 2. CLIENT INITIALIZATION
+# ==================================================
 
 _client = None
+_LAST_ERROR = None
 
 
 def get_client():
-    """Create and return the Gemini client."""
+    """Initialize and return Gemini API client."""
 
     global _client
 
     if not API_KEY:
         raise RuntimeError(
             "Gemini API key missing. Add GEMINI_API_KEY "
-            "or LLM_API_KEY to your .env file."
+            "to your .env file or Streamlit Cloud Secrets."
         )
 
     if _client is None:
@@ -57,69 +80,163 @@ def get_client():
 
 
 def is_configured():
-    """Check whether the Gemini API key is configured."""
+    """Check whether an API key is configured."""
     return bool(API_KEY)
 
 
-def get_model_name():
+def get_last_error():
+    """Return the most recent API error."""
+    return _LAST_ERROR
+
+
+def get_last_model():
     """Return the configured Gemini model."""
     return MODEL_NAME
 
 
-# --------------------------------------------------
-# GENERAL TEXT GENERATION
-# --------------------------------------------------
+# ==================================================
+# 3. ERROR HANDLING
+# ==================================================
+
+def _record_error(error):
+    global _LAST_ERROR
+    _LAST_ERROR = str(error)
+
+
+# ==================================================
+# 4. TEXT GENERATION
+# ==================================================
 
 def generate_text(prompt, temperature=0.3):
     """
-    Send a prompt to Gemini and return generated text.
-
-    Args:
-        prompt: Input prompt.
-        temperature: Generation temperature.
-
-    Returns:
-        Generated text as a string.
+    Generate a normal text response using Gemini.
+    Returns a string.
     """
 
-    if not prompt or not str(prompt).strip():
-        raise ValueError("Prompt cannot be empty.")
+    global _LAST_ERROR
 
-    client = get_client()
+    try:
+        if not prompt or not str(prompt).strip():
+            raise ValueError("Prompt cannot be empty.")
 
-    response = client.models.generate_content(
-        model=MODEL_NAME,
-        contents=str(prompt),
-        config={
-            "temperature": temperature
-        }
-    )
+        client = get_client()
 
-    result = getattr(response, "text", None)
-
-    if not result:
-        raise RuntimeError(
-            "Gemini returned an empty response."
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=str(prompt),
+            config={
+                "temperature": temperature
+            }
         )
 
-    return result.strip()
+        result = getattr(response, "text", None)
+
+        if not result:
+            raise RuntimeError(
+                "Gemini returned an empty response."
+            )
+
+        _LAST_ERROR = None
+        return result.strip()
+
+    except Exception as error:
+        _record_error(error)
+        raise
 
 
-# --------------------------------------------------
-# RESUME ANALYSIS
-# --------------------------------------------------
+# ==================================================
+# 5. JSON GENERATION
+# ==================================================
 
-def analyze_resume(resume_text, job_description=""):
+def _extract_json(text):
+    """Extract and parse JSON from Gemini response."""
+
+    if not text:
+        raise ValueError("Gemini returned an empty JSON response.")
+
+    cleaned = text.strip()
+
+    # Remove Markdown code fences
+    cleaned = re.sub(
+        r"^```(?:json)?\s*",
+        "",
+        cleaned,
+        flags=re.IGNORECASE
+    )
+
+    cleaned = re.sub(r"\s*```$", "", cleaned)
+
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        pass
+
+    # Attempt to locate a JSON object
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+
+    if start != -1 and end > start:
+        return json.loads(cleaned[start:end + 1])
+
+    # Attempt to locate a JSON array
+    start = cleaned.find("[")
+    end = cleaned.rfind("]")
+
+    if start != -1 and end > start:
+        return json.loads(cleaned[start:end + 1])
+
+    raise ValueError(
+        "Gemini response did not contain valid JSON."
+    )
+
+
+def generate_json(prompt, temperature=0.2):
     """
-    Analyze a resume using Gemini.
-
-    Args:
-        resume_text: Extracted resume text.
-        job_description: Optional job description.
+    Generate structured JSON using Gemini.
 
     Returns:
-        Gemini-generated analysis as a string.
+        Python dictionary or list.
     """
+
+    global _LAST_ERROR
+
+    try:
+        if not prompt or not str(prompt).strip():
+            raise ValueError("Prompt cannot be empty.")
+
+        client = get_client()
+
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=(
+                str(prompt)
+                + "\n\nReturn only valid JSON. "
+                "Do not include Markdown code fences."
+            ),
+            config={
+                "temperature": temperature,
+                "response_mime_type": "application/json"
+            }
+        )
+
+        result = getattr(response, "text", None)
+
+        parsed_result = _extract_json(result)
+
+        _LAST_ERROR = None
+        return parsed_result
+
+    except Exception as error:
+        _record_error(error)
+        raise
+
+
+# ==================================================
+# 6. RESUME ANALYSIS
+# ==================================================
+
+def analyze_resume(resume_text, job_description=""):
+    """Analyze a resume and return Gemini-generated text."""
 
     if not resume_text or not resume_text.strip():
         raise ValueError("Resume text is empty.")
@@ -127,9 +244,9 @@ def analyze_resume(resume_text, job_description=""):
     if job_description and job_description.strip():
 
         prompt = f"""
-You are an expert AI resume analyst and career advisor.
+You are an expert AI resume analyst.
 
-Analyze the following resume against the job description.
+Analyze the candidate's resume against the job description.
 
 RESUME:
 {resume_text}
@@ -137,69 +254,67 @@ RESUME:
 JOB DESCRIPTION:
 {job_description}
 
-Provide the analysis in these sections:
+Provide:
+1. Estimated job match score out of 100
+2. Resume quality score out of 100
+3. Professional summary
+4. Matching skills
+5. Missing skills
+6. Experience analysis
+7. Project analysis
+8. ATS keyword recommendations
+9. Resume improvement suggestions
+10. Interview questions
 
-1. Estimated Job Match Score (0-100)
-2. Estimated Resume Quality Score (0-100)
-3. Professional Resume Summary
-4. Matching Skills and Technologies
-5. Missing or Weak Skills
-6. Relevant Experience Analysis
-7. Project Strengths
-8. ATS Optimization Recommendations
-9. Specific Resume Improvement Suggestions
-10. Interview Questions Based on the Resume
-
-Be specific, evidence-based, and honest.
+Be specific and evidence-based.
 Do not invent qualifications or experience.
-Explain that match scores are estimates, not hiring decisions.
+Scores are estimates, not hiring decisions.
 """
 
     else:
 
         prompt = f"""
-You are an expert AI resume analyst and career advisor.
+You are an expert AI resume analyst.
 
 Analyze the following resume.
 
 RESUME:
 {resume_text}
 
-Provide the analysis in these sections:
+Provide:
+1. Professional summary
+2. Core technical skills
+3. Key strengths
+4. Potential skill gaps
+5. Experience analysis
+6. Project evaluation
+7. Suitable job roles
+8. Resume quality score out of 100
+9. ATS recommendations
+10. Interview questions
 
-1. Professional Resume Summary
-2. Core Technical Skills
-3. Key Strengths
-4. Potential Skill Gaps
-5. Experience and Project Evaluation
-6. ATS Optimization Recommendations
-7. Suitable Job Roles
-8. Resume Quality Score (0-100)
-9. Recommended Improvements
-10. Interview Questions Based on the Resume
-
-Be specific, evidence-based, and honest.
-Do not invent qualifications or experience.
+Be specific and honest.
+Do not invent candidate qualifications.
 """
 
-    return generate_text(prompt, temperature=0.3)
+    return generate_text(prompt)
 
 
-# --------------------------------------------------
-# JOB MATCH ANALYSIS
-# --------------------------------------------------
+# ==================================================
+# 7. JOB MATCH ANALYSIS
+# ==================================================
 
 def match_resume_to_job(resume_text, job_description):
-    """Generate a focused resume-to-job comparison."""
+    """Compare a resume with a job description."""
 
-    if not resume_text.strip():
+    if not resume_text or not resume_text.strip():
         raise ValueError("Resume text is empty.")
 
-    if not job_description.strip():
+    if not job_description or not job_description.strip():
         raise ValueError("Job description is empty.")
 
     prompt = f"""
-Compare this candidate's resume with the job description.
+Compare the resume with the job description.
 
 RESUME:
 {resume_text}
@@ -207,27 +322,26 @@ RESUME:
 JOB DESCRIPTION:
 {job_description}
 
-Return:
-
-1. Overall match percentage
-2. Matching technical skills
-3. Missing technical skills
+Provide:
+1. Overall match score
+2. Matching skills
+3. Missing skills
 4. Relevant experience
 5. Project relevance
 6. ATS keyword gaps
-7. Five actionable improvements
-8. Five likely interview questions
+7. Improvement recommendations
+8. Likely interview questions
 
-Only use information supported by the resume.
-Do not fabricate experience or skills.
+Do not invent skills or experience.
+Return only evidence-based findings.
 """
 
-    return generate_text(prompt, temperature=0.2)
+    return generate_text(prompt)
 
 
-# --------------------------------------------------
-# CONNECTION TEST
-# --------------------------------------------------
+# ==================================================
+# 8. CONNECTION TEST
+# ==================================================
 
 def test_connection():
     """Test the Gemini API connection."""
@@ -251,66 +365,3 @@ def test_connection():
             "model": MODEL_NAME,
             "error": str(error)
         }
-
-
-# --------------------------------------------------
-# BACKWARD COMPATIBILITY FOR APP.PY
-# --------------------------------------------------
-
-import json
-import re
-
-_LAST_ERROR = None
-
-
-def get_last_error():
-    """Return the most recent LLM error."""
-    return _LAST_ERROR
-
-
-def get_last_model():
-    """Return the currently configured model."""
-    return MODEL_NAME
-
-
-def generate_json(prompt, temperature=0.2):
-    """
-    Generate a structured JSON response from Gemini.
-    Compatible with the existing app.py imports.
-    """
-
-    global _LAST_ERROR
-
-    try:
-        client = get_client()
-
-        response = client.models.generate_content(
-            model=MODEL_NAME,
-            contents=prompt,
-            config={
-                "temperature": temperature,
-                "response_mime_type": "application/json"
-            }
-        )
-
-        result = getattr(response, "text", None)
-
-        if not result:
-            raise RuntimeError("Gemini returned an empty response.")
-
-        result = result.strip()
-
-        # Remove Markdown JSON fences if present
-        result = re.sub(r"^```json\s*", "", result)
-        result = re.sub(r"^```\s*", "", result)
-        result = re.sub(r"\s*```$", "", result)
-
-        parsed = json.loads(result)
-
-        _LAST_ERROR = None
-        return parsed
-
-    except Exception as error:
-        _LAST_ERROR = str(error)
-        raise
-
