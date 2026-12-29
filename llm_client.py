@@ -251,3 +251,66 @@ def test_connection():
             "model": MODEL_NAME,
             "error": str(error)
         }
+
+
+# --------------------------------------------------
+# BACKWARD COMPATIBILITY FOR APP.PY
+# --------------------------------------------------
+
+import json
+import re
+
+_LAST_ERROR = None
+
+
+def get_last_error():
+    """Return the most recent LLM error."""
+    return _LAST_ERROR
+
+
+def get_last_model():
+    """Return the currently configured model."""
+    return MODEL_NAME
+
+
+def generate_json(prompt, temperature=0.2):
+    """
+    Generate a structured JSON response from Gemini.
+    Compatible with the existing app.py imports.
+    """
+
+    global _LAST_ERROR
+
+    try:
+        client = get_client()
+
+        response = client.models.generate_content(
+            model=MODEL_NAME,
+            contents=prompt,
+            config={
+                "temperature": temperature,
+                "response_mime_type": "application/json"
+            }
+        )
+
+        result = getattr(response, "text", None)
+
+        if not result:
+            raise RuntimeError("Gemini returned an empty response.")
+
+        result = result.strip()
+
+        # Remove Markdown JSON fences if present
+        result = re.sub(r"^```json\s*", "", result)
+        result = re.sub(r"^```\s*", "", result)
+        result = re.sub(r"\s*```$", "", result)
+
+        parsed = json.loads(result)
+
+        _LAST_ERROR = None
+        return parsed
+
+    except Exception as error:
+        _LAST_ERROR = str(error)
+        raise
+
